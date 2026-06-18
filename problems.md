@@ -73,3 +73,10 @@
 
 **"unique_ptr 能转移吗？"**
 > 可以，用 `std::move`，转移后原来的 `unique_ptr` 变为空。这也是工厂函数返回 `unique_ptr` 的惯用法——调用方用 `std::move` 接管所有权。
+
+
+
+
+hi
+
+this is in state

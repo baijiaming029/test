@@ -8,7 +8,7 @@ mutex mtx;
 condition_variable cv;
 int current_order = 1;
 void print(char name, int order){
-    for(int i= 0; i < 10; i++){
+    for(int i = 0; i < 10; i++){
         unique_lock<mutex> lock(mtx);
         cv.wait(lock, [order](){ return current_order == order; });
         cout << name << " ";

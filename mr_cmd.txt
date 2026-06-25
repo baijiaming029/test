@@ -1,0 +1,7 @@
+git fetch origin
+git checkout -b jiaming/geely origin/proj-sek109-release-20260512648 #切换到开发分支
+git add .
+git commit -m '[][]: '
+./scripts/pretest.sh
+git push 得到对应的指令和链接
+进入链接

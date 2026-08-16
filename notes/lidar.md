@@ -3,6 +3,8 @@
 > 参考文件：`onboard/lidar/spin_publisher_module.cc` / `.h` / `spin_structs.h` / `spin_util.cc`
 > 学习日期：2026-06-09
 
+> 公开仓库合规提醒：本文涉及工作代码结构与运行参数。提交到公开仓库前，应确认相关内容允许公开；建议删除公司内部路径、接口名、车型/客户标识、完整源码片段和未经公开的实测指标，只保留抽象后的技术原理与个人工作总结。
+
 ---
 
 ## 目录
@@ -20,6 +22,9 @@
 11. [内存管理总结](#11-内存管理总结)
 12. [面试知识点速查](#12-面试知识点速查)
 13. [开发陷阱速查](#13-开发陷阱速查)
+14. [简历条目支撑与数据口径](#14-简历条目支撑与数据口径)
+15. [性能基准测试方案](#15-性能基准测试方案)
+16. [简历条目模板](#16-简历条目模板)
 
 ---
 
@@ -48,7 +53,7 @@
 │  │  FaultThread（epoll，故障码监听）              │   │
 │  └──────────────────────────────────────────────┘   │
 └──────────────────────────────────────────────────────┘
-    │  SHM（零拷贝）    │  SHM（压缩）     │  Lite
+    │  SHM（避免额外大块复制）│  SHM（压缩）     │  Lite
     ↓                  ↓                 ↓
 PerceptionModule   LoggingModule   HealthManager
 （障碍物检测）      （录制上传）     （故障告警）
@@ -277,10 +282,9 @@ void SetCurrentThreadRtSchedRR(const char* thread_name_for_log) {
     const int min_pri = sched_get_priority_min(SCHED_RR);  // Linux: 1
     const int max_pri = sched_get_priority_max(SCHED_RR);  // Linux: 99
 
-    // 60% 位置（约优先级 60）：
-    //   高于普通用户 RT 任务（通常 1~20）
-    //   低于内核 UDP softirq（负责把网卡数据写进 socket 缓冲区）
-    //   如果高于 softirq → softirq 跑不了 → 缓冲区不更新 → 死锁
+    // 60% 位置（约优先级 60）。具体优先级必须结合整机的 IRQ/softirq、
+    // 其他实时线程、CPU 亲和性和 RT runtime 预算通过压力测试确定，
+    // 不能仅凭数值推断它与内核网络处理线程的固定优先级关系。
     sched_param sp{};
     sp.sched_priority = min_pri + (int)((max_pri - min_pri) * 0.6);
 
@@ -292,17 +296,11 @@ void SetCurrentThreadRtSchedRR(const char* thread_name_for_log) {
 }
 ```
 
-**调度优先级层次**：
-```
-优先级 99  ：内核 watchdog
-优先级 ~80 ：内核 softirq（UDP 收包、网卡中断处理）
-优先级 60  ：我们的接收线程（SCHED_RR）← 设这里
-优先级  0  ：处理线程、Lite 线程（SCHED_OTHER/CFS）
-```
+**注意**：Linux 网络中断、softirq/ksoftirqd 的执行上下文和调度策略会受内核版本、是否启用 PREEMPT_RT、IRQ 线程化和 CPU 亲和性配置影响，不能统一写成“softirq 固定优先级约 80”。优先级是否合理应以 `cyclictest`、`perf sched`、丢包计数和 P99/P999 调度延迟为依据。
 
 ### 4.3 实时线程饿死普通线程（最容易犯的错）
 
-`SCHED_RR` 优先级 60，只要不主动让出 CPU，普通线程（优先级 0）永远排不上队。环形缓冲区满时：
+在同一 CPU 上，只要更高优先级的 `SCHED_RR` 线程持续处于 runnable 状态，普通 `SCHED_OTHER` 线程就可能长期得不到运行机会。环形缓冲区满时：
 
 ```cpp
 // 错误写法：自旋等待（会死锁）
@@ -343,7 +341,7 @@ int AcquireWriteBatch(LidarPacket** ptrs, int max_count) {
     // ... 填充 ptrs
 }
 
-// 2. recvfrom 直接写入预申请的槽（零拷贝）
+// 2. recvfrom 直接写入预申请的槽（无中间用户态缓冲区、无额外堆分配）
 
 // 3. 提交（推进 write_idx_，消费者可见）
 void CommitWrite(int count) {
@@ -370,26 +368,19 @@ void AdvanceRead(int count) {
 }
 ```
 
-### 5.4 memory_order 三个必要性
+### 5.4 memory_order 的作用边界
 
-| 问题 | 没有 atomic 的后果 | atomic 的解决 |
+| 问题 | 错误实现的后果 | acquire/release 的作用 |
 |---|---|---|
-| 编译器重排 | 先推 write_idx，再写数据，消费者读到旧数据 | `release` 禁止 store 之前的写移到 store 之后 |
-| CPU 乱序执行 | 机器码顺序≠实际执行顺序 | `fetch_add(release)` 生成 fence 指令（x86: mfence，ARM: dmb） |
-| 缓存不可见 | 写操作停在本核 L1，其他核看不到 | `release-store` 广播，`acquire-load` 强制从全局读 |
+| 发布顺序错误 | 先发布 `write_idx`，再写槽位数据，消费者可能读到未完成内容 | release 保证发布索引之前的写不能被重排到发布之后 |
+| 消费顺序错误 | 消费者先读取槽位，再确认生产者是否已提交 | acquire 保证观察到已发布索引后再读取对应槽位 |
+| 数据竞争 | 对同一非原子对象进行无同步并发访问属于未定义行为 | atomic 索引配合单生产者/单消费者所有权，建立无数据竞争协议 |
 
-**happens-before 保证**：消费者 `acquire-load` 读到生产者 `release-store` 写入的值时，生产者在 release 之前的所有写，对消费者 acquire 之后全部可见。
+**happens-before 保证**：消费者的 acquire 操作读到由生产者 release 操作发布的索引值时，生产者在 release 之前对槽位的写 happens-before 消费者随后对该槽位的读。具体生成哪些屏障指令取决于体系结构、编译器和所用的原子操作；不能笼统写成“x86 一定生成 mfence”或“acquire 强制从全局内存读取”。
 
 ### 5.5 为什么不用 mutex
 
-```
-mutex = 内存屏障 + 互斥阻塞（futex 系统调用 + 线程挂起/唤醒）
-SPSC atomic = 只有内存屏障，无互斥（两线程访问不同槽，天然无竞争）
-```
-
-用 mutex 的额外代价：
-- 系统调用开销（`futex`）
-- **优先级反转**：SCHED_RR 接收线程等 SCHED_OTHER 处理线程释放锁 → 实时线程被卡住 → 丢包
+SPSC 队列利用“一个生产者、一个消费者”的固定所有权避免互斥竞争，只需要用原子索引建立发布/消费顺序。普通 Linux mutex 在无竞争路径下通常只执行用户态原子操作，并不会每次都进入 `futex`；只有发生竞争或等待时才可能进入内核。因此，SPSC 的价值应表述为减少竞争、阻塞、上下文切换和优先级反转风险，而不是假设“每个数据包都节省一次 futex 系统调用”。
 
 ---
 
@@ -472,7 +463,7 @@ int PublishReadyPartialSpins(...) {
 }
 ```
 
-**业务价值**：128 条扫描线约 3~4ms（1/28 圈）。感知模块不等 100ms 完整帧，提前 70ms 开始处理，端到端感知延迟从 ~120ms 降到 ~50ms。
+**业务价值**：若一帧约 3600 条扫描线、帧率为 10Hz，则 128 条扫描线的理论采集时间约为 3.6ms。该数值表示“第一批数据最早可用时间”，不等于端到端感知延迟的实际降幅；真实收益还取决于位姿等待、拼帧计算、调度、下游是否支持流式消费等因素，应通过发布与订阅时间戳测量。
 
 ### 6.5 E2E 完整性校验（奇瑞 ATX 专用）
 
@@ -699,7 +690,7 @@ QLOG_IF_NOT_OK(WARNING,
         lidar_params_.installation().lidar_id()));
 ```
 
-Channel：`lidar_spin`（SHM 类型，零拷贝）
+Channel：`lidar_spin`（SHM 类型；发布阶段避免完整 payload 序列化与额外复制）
 
 ### 9.2 压缩帧：encoded_lidar_frame（录制用）
 
@@ -777,24 +768,26 @@ void SpinPublisherModule::OnSubscribeChannels() {
 
 | 数据 | 分配时机 | 方式 | 大小 |
 |---|---|---|---|
-| `PacketRingBuffer::buffer_` | 构造函数 | `vector::resize()` | 32 × batch × 25KB ≈ 几十MB |
+| `PacketRingBuffer::buffer_` | 构造函数 | `vector::resize()` | 32 × batch × 25KB；应按实际 batch 计算，不能统一写成几十MB |
 | 每个 `LidarPacket::data` | 构造时 `reserve(kEthernetMtu=25000)` | `vector::reserve()` | 25KB/包 |
-| `Spin` 对象 | `Spin::MakeSpinOnShm()` | SHM placement new | ~11MB（AT128） |
+| `Spin` 对象 | `Spin::MakeSpinOnShm()` | SHM placement new | 区分预留上限、实际有效点数与序列化后大小，运行时记录为准 |
 | `packet_buffer_` | 构造函数 | `vector::resize()` | min_batch × 25KB |
 | `pose_history_` | 构造时 `circular_buffer{20}` | boost 固定容量 | 20 × sizeof(VehiclePoseWithTimestamp) |
 
-**recvfrom 的零拷贝路径**：
+**recvfrom 的无额外堆分配路径**：
 
 ```
-内核缓冲区 → recvfrom → slot->data（预分配内存，resize(nbytes) 只改 size，无分配）
+内核缓冲区 → recvfrom → slot->data（预分配内存，resize(nbytes) 只改 size，无额外堆分配）
 ```
+
+这里仍然存在内核到用户态缓冲区的数据复制，因此不应称为端到端零拷贝。
 
 **SHM placement new**：
 
 ```cpp
 static std::unique_ptr<ShmMessage> MakeSpinOnShm(LidarModel lidar_type) {
     // shm_alloc(SizeInBytes) → 在共享内存区域 placement-new 一个 Spin
-    // 感知进程 mmap 同一块内存，读到的就是已校正的点云，零拷贝
+    // 感知进程 mmap 同一共享内存对象，发布后的 IPC 路径可避免再次复制大块 payload
 }
 ```
 
@@ -823,10 +816,10 @@ static_assert(sizeof(CalibratedReturn) == 20);  // 跨进程版本布局必须�
 ### 线程调度
 
 **Q：为什么 SCHED_RR？**
-> AT128 12000包/秒，间隔 83us，CFS 调度延迟可达 30ms，必须实时调度保证及时取包。
+> 高频 UDP 收包需要降低长尾调度抖动。`SCHED_RR` 可以提高接收线程相对普通任务的调度优先级，但不直接保证某个延迟上界；需要结合 CPU 亲和性、IRQ 配置、P99/P999 调度延迟和丢包计数验证。
 
 **Q：优先级为什么是 60%？**
-> 高于普通 RT 任务，但低于 UDP softirq（负责写 socket 缓冲区）。超过 softirq → 缓冲区不更新 → 死锁。
+> 这是工程配置，不是通用规则。应在整机负载下检查网络 IRQ/softirq、其他实时任务及 RT runtime 预算，选择既能及时收包、又不会长期饿死处理线程的最低有效优先级。
 
 **Q：SCHED_RR 最危险的错误？**
 > 缓冲区满时不主动 sleep，会把所有普通线程饿死，形成死锁。
@@ -834,7 +827,7 @@ static_assert(sizeof(CalibratedReturn) == 20);  // 跨进程版本布局必须�
 ### 无锁队列
 
 **Q：为什么 SPSC 不用 mutex？**
-> 天然无竞争，只需内存屏障；mutex 引入 futex 开销和优先级反转风险。
+> 单生产者/单消费者模型允许双方分别拥有写索引和读索引，用 acquire/release 建立可见性，不需要互斥临界区。相比可能发生竞争的 mutex，可减少阻塞、上下文切换和优先级反转风险；不能假设无竞争 mutex 每次都会调用 futex。
 
 **Q：memory_order_release/acquire 的作用？**
 > 解决编译器重排、CPU 乱序、缓存不可见三个问题，建立 happens-before 关系。
@@ -851,7 +844,7 @@ static_assert(sizeof(CalibratedReturn) == 20);  // 跨进程版本布局必须�
 > 内参校正的变换矩阵用到 `scan.pose`，位姿不填就是零矩阵，结果全错。
 
 **Q：局部帧的业务价值？**
-> 每 128 条扫描线（3~4ms）发一次，感知提前 70ms 开始处理，端到端延迟从 120ms 降到 50ms。
+> 每 128 条扫描线提供一次增量点云，使支持流式消费的下游不必等待完整扫描帧。3~4ms 是采集比例的理论值；实际发布提前量和端到端收益需用同一时钟域的埋点测量。
 
 ---
 
@@ -874,23 +867,36 @@ static_assert(sizeof(CalibratedReturn) == 20);  // 跨进程版本布局必须�
 
 ## 一句话总结
 
-SpinPublisherModule 是一个**实时传感器数据采集 + 多步几何变换流水线**：实时线程从 UDP socket 收包，通过无锁 SPSC 队列传给处理线程，处理线程完成拼帧、运动补偿、内参校正，把"以传感器为中心的极坐标原始测量"变换成"世界坐标系下精确的三维点云"，通过共享内存零拷贝交给感知。每个设计决策——实时调度、无锁队列、预计算查找表、局部帧——都是为了在嵌入式 SoC 的资源约束下，保证 10Hz 帧率和亚毫秒级传输延迟。
+SpinPublisherModule 是一个**实时传感器数据采集 + 多步几何变换流水线**：接收线程从 UDP socket 收包，通过 SPSC 队列传给处理线程，处理线程完成拼帧、运动补偿和内参校正，再通过共享内存向感知模块发布点云。实时调度、无锁队列、预分配、查找表和局部帧的共同目标，是在嵌入式 SoC 的资源约束下控制丢包、平均延迟和长尾抖动；具体收益必须以同一硬件、同一数据集下的实测结果为准。
 
 ---
 
-## 14. 简历条目支撑：关键代码 + 可量化指标
+## 14. 简历条目支撑与数据口径
 
 > 对应简历：Lite 中间件与点云数据发布链路开发
 
+### 14.1 指标可信度分级
+
+文档中的数字必须标注来源，避免把理论上限或行业参考写成个人实测：
+
+| 级别 | 含义 | 可否写入简历 |
+|---|---|---|
+| A：实测 | 同一硬件、同一输入、同一统计口径下的前后对比，保留日志或报告 | 可以，优先写 P50/P95/P99、CPU、丢包率 |
+| B：代码事实 | 帧率配置、批大小、缓冲区容量、预分配次数、消息布局 | 可以，但应写成“支撑/实现”，不要转换成未经测量的性能收益 |
+| C：理论推算 | 根据扫描比例、对象容量或点大小计算的理想值 | 只用于解释设计，不直接写成实际优化结果 |
+| D：外部参考 | 论文、官方文档或其他自动驾驶栈的公开基准 | 用于校验量级，不能冒充本项目数据 |
+
+公开参考：Autoware 在点云预处理链路应用 Agnocast 后，报告平均响应时间改善约 4ms、平均改善约 16%、最坏响应时间改善约 25%。这说明完整点云链路常见收益是毫秒级或百分之十几，而不是把微基准中的微秒级 IPC 开销直接当成端到端结果。参考：[Autoware 部署讨论](https://github.com/orgs/autowarefoundation/discussions/5835)、[Agnocast 论文](https://arxiv.org/abs/2506.16882)。
+
 ---
 
-### 条目一：基于 PublishShmMsg 共享内存机制完成点云数据零拷贝发布
+### 条目一：基于 PublishShmMsg 的共享内存点云发布
 
 #### 关键代码
 
 ```cpp
 // spin_publisher_module.cc:2301-2309
-// 局部帧：直接发布 SHM 对象引用，不做任何拷贝
+// 局部帧：发布已位于 SHM 中的对象，避免 IPC 阶段再次复制大块 payload
 QLOG_IF_NOT_OK(WARNING, lite_module_->PublishShmMsg(new_spin_shm));
 
 // 完整帧：附带 mid_scan 时间戳用于端到端延迟统计
@@ -914,9 +920,9 @@ static int SizeInBytes(LidarModel lidar_type) {
 ```
 
 ```cpp
-// Spin 存在共享内存，感知进程 mmap 同一块地址
+// Spin 在共享内存中构造，感知进程映射同一共享内存对象
 static std::unique_ptr<ShmMessage> MakeSpinOnShm(LidarModel lidar_type) {
-    // placement new in SHM region：不经过堆分配，不需要序列化
+    // placement new in SHM region：发布阶段不需要将完整 payload 再序列化到 IPC 缓冲区
 }
 REGISTER_SHM_MSG_WITHOUT_SIZE(Spin);  // 声明 Spin 为可直接 SHM 存储类型
 ```
@@ -925,14 +931,14 @@ REGISTER_SHM_MSG_WITHOUT_SIZE(Spin);  // 声明 Spin 为可直接 SHM 存储类�
 
 | 指标 | 数值 | 来源 |
 |---|---|---|
-| 单帧点云大小（AT128，双回波） | `3620 × 128 × 49B ≈ 22.7 MB` | `SizeInBytes()` 公式 |
+| Spin 共享内存容量上限 | `3620 × 128 × 49B ≈ 22.7 MB` | `SizeInBytes()` 理论推算；不等于每帧实际有效数据量 |
 | 帧率 | `10 Hz` | `kLidarSpinningRate = 10` |
-| 跨进程数据吞吐量 | `22.7 MB × 10 = 227 MB/s` | 帧大小 × 帧率 |
-| SHM 传输拷贝次数 | **0 次**（placement new + mmap） | `PublishShmMsg` 实现 |
-| 若用 Protobuf 序列化传输 | 至少 2 次拷贝（序列化 + 反序列化）+ CPU 编解码耗时 | 对比方案 |
-| 序列化开销（录制用途） | 约 5~8 MB/帧（只含 raw_returns，Snappy 压缩后） | `Serialize` 只存原始测量值 |
+| 理论业务数据率上限 | `22.7 MB × 10 ≈ 227 MB/s` | 容量上限 × 帧率；实际值应记录有效字节数 |
+| SHM 发布阶段的完整 payload 复制 | 设计目标为 **0 次额外完整拷贝** | 需要确认生产者是否直接在 SHM 中构造、订阅者是否直接引用且无 fallback |
+| 端到端复制 | 不为 0 | UDP 的内核到用户态复制、点云生成写入仍然存在 |
+| 压缩帧大小与压缩比 | 待实测 | 记录压缩前后有效字节数与压缩耗时，不能仅凭经验写 3~4 倍 |
 
-**一句话**：单帧 22.7MB、10Hz 的点云数据，通过共享内存零拷贝避免了 227 MB/s 的内存带宽消耗和 Protobuf 序列化 CPU 开销。
+**准确表述**：在最大约 22.7MB 的 Spin 共享内存对象和 10Hz 配置下，`PublishShmMsg` 避免发布/订阅阶段的完整 payload 序列化与额外复制。它减少的是额外复制带宽，而不是消除生成点云本身的全部内存写入。
 
 ---
 
@@ -966,7 +972,7 @@ const int start_scan = PublishReadyPartialSpins(ctx, ...); // ← 优先
 PublishOrDropFinalSpin(ctx, ...);                          // ← 之后
 ```
 
-#### 延迟分析与可量化指标
+#### 理论提前量与实测边界
 
 AT128 参数：约 3600 条扫描线/帧，10Hz（100ms/帧），128 线束
 
@@ -988,10 +994,11 @@ Partial Spin 模式：
 | 第一批局部帧到达时刻 | `100ms × (128/3600) ≈ 3.6ms` | 扫描比例 |
 | 感知可见第一个点的时刻（优化前） | `~100ms` | 等整帧 |
 | 感知可见第一个点的时刻（优化后） | `~3.6ms` | 第一批局部帧 |
-| 感知流水线启动时间提前量 | **~96ms** | 100ms - 3.6ms |
-| 端到端感知延迟降低（估算） | **50~70ms** | 前半帧重叠处理 |
+| 第一批数据理论最早可用时间提前量 | **~96ms** | 100ms - 3.6ms；只表示采集窗口差异 |
+| 实际发布提前量 | 待测 | `t_partial_publish - t_first_scan` 与 `t_full_publish - t_first_scan` 的差值 |
+| 端到端感知延迟降低 | 待测 | 取决于下游是否流式消费及计算能否与采集重叠 |
 
-**直觉解释**：雷达旋转时，感知不需要等待"画完整幅画"，3.6ms 后就能开始处理左侧 1/28 的点云，到 100ms 整帧到齐时感知已经处理完前 ~70% 的帧，整体端到端延迟大幅降低。
+**准确表述**：Partial Spin 把“等待完整扫描”改为“分批提供可用数据”。3.6ms 是理想扫描比例推算，不包含位姿覆盖等待、拼帧计算、线程调度和 IPC；只有下游支持增量处理时，这种提前量才可能转化为端到端收益。
 
 ---
 
@@ -1043,30 +1050,31 @@ setsockopt(socket_id, SOL_SOCKET, SO_RCVBUF, &requested, sizeof(requested));
 
 | 优化点 | 指标 | 数值 | 来源 |
 |---|---|---|---|
-| SCHED_RR 接收线程 | 调度延迟上界 | **< 1ms**（实时调度） vs CFS 30~40ms | `sched_get_priority_*` |
+| SCHED_RR 接收线程 | 降低长尾调度抖动 | 待用 `perf sched`/trace/cyclictest 测量；策略本身不保证 `<1ms` 上界 | 实测 |
 | AT128 收包间隔 | 1/12000 包/秒 | **83 微秒** | 厂商规格 |
-| 不用实时调度时丢包风险 | CFS 单次调度延迟 | 30~40ms >> 83us | Linux CFS 特性 |
-| SPSC 无锁 vs mutex | 省去 futex 系统调用 | 约 1~3 微秒/次 | futex 开销 |
-| SPSC 无锁操作次数 | 每帧 ~12,000 次 | 节省 **12~36ms** futex 开销/帧 | 推算 |
-| 伪共享消除（alignas(64)） | 两核并发写 atomic 的缓存行失效 | 0 次（各独占 64B） vs 每次写都失效 | CPU 架构 |
+| 收包调度风险 | 调度停顿可能造成 socket 队列积压 | 用包序号、socket drop、ring drop 和 P99/P999 延迟验证 | 实测 |
+| SPSC 相对 mutex | 避免队列互斥竞争和阻塞 | 不假设每次 mutex 都调用 futex；通过基准测试比较吞吐与长尾 |
+| 包量口径 | 约 12,000 包/秒 | 10Hz 时约 1,200 包/帧，而不是 12,000 包/帧 |
+| 缓存行对齐 | 减少独立热点原子变量的伪共享 | 不能表述为“缓存行失效 0 次”，双方仍会读取对方索引 |
 | 环形缓冲区预分配 | recvfrom 路径上堆分配次数 | **0 次**（全部 reserve）| 代码直接体现 |
-| socket 缓冲区 | 内核层最大可缓存量 | **4 MB**（约 4000 个包的余量） | `kSocketReceiveBufferSize` |
-| 默认 rmem_max（未配置时） | ~200KB → 仅 200 个包余量 | 高负载下极易丢包 | Linux 默认值 |
+| socket 缓冲区 | 请求值 | **4 MB**；有效可用值受内核翻倍记账、skb 开销和 `rmem_max` 影响 | `getsockopt` 实测 |
+| 可缓存包数 | 待测 | `有效 payload 容量 / 平均包长`，不能忽略 skb 开销 |
 
-**整体链路延迟拆解（AT128，一帧 100ms）**：
+**整体链路延迟测量点（AT128，一帧约100ms）**：
 
 ```
-雷达发出 UDP 包
-  → 内核 DMA 写 socket 缓冲区（纳秒级，硬件）
-  → SCHED_RR 接收线程调度到（< 1ms，实时保证）
-  → recvfrom → SPSC 写槽（无分配，< 1us）
-  → CommitWrite release 可见（1 原子操作，< 100ns）
-  → 处理线程 PeekBatch acquire（1 原子操作，< 100ns）
-  → 拼帧 + 位姿插值 + 内参校正（~3ms/批次，CPU 运算）
-  → PublishShmMsg（SHM，0 拷贝，< 1us）
-  → 感知进程 mmap 读取（直接访问，0 拷贝，< 1us）
+t0：数据包或扫描线的传感器时间戳
+  → t1：recvfrom 返回并写入预分配槽
+  → t2：SPSC batch 被处理线程取出
+  → t3：拼帧、位姿插值和内参校正完成
+  → t4：PublishShmMsg 调用前后
+  → t5：下游订阅回调开始
+  → t6：下游本批处理完成
 
-第一批局部帧到感知：≈ 3.6ms（收包时间）+ < 5ms（处理）≈ 8~10ms
+同机 IPC 延迟 = t5 - t4
+局部帧生产延迟 = t4(partial) - t0
+完整帧生产延迟 = t4(full) - t0
+端到端处理延迟 = t6 - t0（仅在时钟域已同步时成立）
 ```
 
 ---
@@ -1075,9 +1083,99 @@ setsockopt(socket_id, SOL_SOCKET, SO_RCVBUF, &requested, sizeof(requested));
 
 | 简历描述 | 关键代码位置 | 核心量化数据 |
 |---|---|---|
-| `PublishShmMsg` 零拷贝发布 | `spin_publisher_module.cc:2301`；`spin_structs.h:425` | 单帧 22.7MB，10Hz，**0 次拷贝**，节省 227 MB/s 内存带宽 |
-| 支撑高频点云数据跨进程传输 | `REGISTER_SHM_MSG_WITHOUT_SIZE(Spin)`；`MakeSpinOnShm` | 22.7MB × 10Hz = 227 MB/s 吞吐，传输开销 < 1μs |
-| Partial Spin 降低感知延迟 | `kNumScansPerPartialSpin=128`；`PublishReadyPartialSpins` | 感知启动提前 **~96ms**，端到端延迟降低 **50~70ms** |
-| 实时线程调度 | `SetCurrentThreadRtSchedRR`；优先级 60% | 调度延迟从 30~40ms 降到 **< 1ms**，满足 83μs 收包时间要求 |
-| 无锁 SPSC 队列 | `PacketRingBuffer`；`alignas(64)`；`memory_order_release/acquire` | **0 次**锁竞争，消除优先级反转，每帧节省 12~36ms futex 开销 |
-| 共享内存通信机制 | `MakeSpinOnShm`（placement new）；`PublishShmMsg` | 跨进程传输 **0 序列化，0 拷贝** |
+| 共享内存发布 | `MakeSpinOnShm`；`PublishShmMsg` | 代码事实：发布阶段避免完整 payload 序列化和额外复制；延迟/CPU收益待测 |
+| 高频点云传输 | `SizeInBytes`；帧率配置 | 容量上限约22.7MB、10Hz为理论业务率上限，不等于实际有效吞吐 |
+| Partial Spin | `kNumScansPerPartialSpin=128`；`PublishReadyPartialSpins` | 第一批理论最早约3.6ms可用；实际发布提前量和E2E收益待测 |
+| 实时线程调度 | `SetCurrentThreadRtSchedRR` | 目标是控制长尾抖动和丢包，不能从调度策略直接推导延迟上界 |
+| 无锁 SPSC 队列 | `PacketRingBuffer`；`alignas(64)`；acquire/release | 代码事实：固定SPSC所有权、无队列互斥阻塞；吞吐和P99改善待测 |
+| 预分配 | ring buffer 与 packet slots | 高频收包路径无额外堆分配，可用分配计数或 profiler 验证 |
+
+---
+
+## 15. 性能基准测试方案
+
+### 15.1 测试目标
+
+分别验证三项优化，不把它们混成一个数字：
+
+1. **共享内存发布**：比较 SHM 与序列化/复制路径的 IPC 延迟、CPU、RSS、数据复制量。
+2. **Partial Spin**：比较第一批可用时间、完整帧时间以及下游端到端完成时间。
+3. **SPSC + 实时调度**：比较吞吐、socket/ring drop、队列深度和 P99/P999 调度抖动。
+
+ROS 2 `performance_test` 将延迟、CPU、常驻内存及收发/丢失样本作为独立指标，这一口径同样适用于本模块。参考：[performance_test](https://docs.ros.org/en/rolling/p/performance_test/) 与 [REP-2014](https://ros.org/reps/rep-2014.html)。
+
+### 15.2 实验控制变量
+
+- Release 构建，关闭会显著影响时序的 debug 日志。
+- 固定硬件、雷达配置、PCAP/录包输入和模块版本。
+- baseline 与 optimized 使用相同 CPU 亲和性、调度策略和系统负载。
+- 预热至少 30 秒，每组采集至少 60 秒，重复不少于 5 次。
+- 同时报告 P50、P95、P99、最大值和丢包率，不能只报平均值。
+- 同机时间戳使用同一单调时钟；传感器时间参与 E2E 计算前先验证时钟同步。
+- 分别记录完整帧和 Partial Spin，避免把理论扫描时间当成软件处理延迟。
+
+### 15.3 建议埋点
+
+| 埋点 | 位置 | 用途 |
+|---|---|---|
+| `t_recv` | `recvfrom` 成功返回后 | 观测收包到用户态的时间线 |
+| `t_commit` | `CommitWrite` 前 | 计算接收与入队开销 |
+| `t_dequeue` | `PeekBatch` 成功后 | 计算排队时间与长尾 |
+| `t_transform_done` | 位姿/内参处理完成后 | 计算点云生成耗时 |
+| `t_publish` | `PublishShmMsg` 前 | 发布端时间戳 |
+| `t_callback` | 下游订阅回调入口 | 计算同机 IPC 延迟 |
+| `t_consume_done` | 下游处理完成 | 计算端到端延迟 |
+
+高频链路不要逐包打印日志。建议写入固定容量 trace buffer，测试结束后批量落盘，以免测量工具本身改变被测链路。
+
+### 15.4 指标计算
+
+```text
+实际有效吞吐 = Σ有效消息字节数 / 测试时长
+同机 IPC 延迟 = t_callback - t_publish
+队列等待时间 = t_dequeue - t_commit
+Partial 提前量 = t_full_publish - t_first_partial_publish
+端到端延迟 = t_consume_done - t_sensor（要求同一时钟域或完成时钟校准）
+socket 丢包率 = socket_drop / received_packets
+ring 丢包率 = ring_drop / (received_packets + ring_drop)
+```
+
+CPU 建议同时记录进程总占用与关键线程占用；内存同时记录 RSS、共享内存池容量和实际使用量。`perf stat`、`pidstat -t`、`perf sched`、tracepoint 或项目已有 trace 系统均可使用，但最终简历只保留能够复现的结果。
+
+### 15.5 结果记录模板
+
+| 指标 | Baseline | Optimized | 变化 | 测试条件 |
+|---|---:|---:|---:|---|
+| 单帧有效大小 | `__ MB` | `__ MB` | - | 雷达型号、回波模式 |
+| 发布频率 | `__ Hz` | `__ Hz` | - | 完整帧/局部帧 |
+| IPC P50/P99 | `__/__ ms` | `__/__ ms` | `__%` | SHM开关 |
+| E2E P50/P99 | `__/__ ms` | `__/__ ms` | `__%` | 同一PCAP |
+| CPU平均/P99 | `__/__%` | `__/__%` | `__`个百分点 | 固定核与频率 |
+| socket/ring drop | `__/__` | `__/__` | `__%` | 60秒压力测试 |
+| RSS/SHM使用量 | `__/__ MB` | `__/__ MB` | `__%` | 相同订阅者数量 |
+
+---
+
+## 16. 简历条目模板
+
+### 16.1 无实测数据时
+
+> 负责激光雷达点云从 UDP 收包、拼帧与坐标校正到感知发布的高频数据链路维护；基于预分配缓冲区、SPSC 队列与共享内存发布减少高频路径上的动态分配、队列阻塞和完整 payload 序列化开销。
+
+> 参与 Partial Spin 局部帧发布机制优化，每 128 条扫描线向下游提供增量点云，减少感知模块等待完整扫描帧的时间，并通过位姿覆盖检查保证局部帧坐标校正有效。
+
+### 16.2 有实测数据后
+
+> 面向【__Hz、单帧__MB、__个订阅者】点云负载，基于共享内存改造跨进程发布路径，使 IPC P99 延迟由【__ms】降至【__ms】，CPU占用下降【__个百分点】，压力测试期间丢包率低于【__%】。
+
+> 设计 Partial Spin 局部帧发布机制，将第一批点云可用时间由【__ms】提前至【__ms】；下游端到端 P99 延迟降低【__%】，并在【__分钟/小时】回放测试中保持【零丢帧/实际丢帧率】。
+
+> 采用 acquire/release 原子语义实现 SPSC 环形队列，通过缓存行对齐与批量收包降低并发热点；队列等待 P99 由【__μs】降至【__μs】，高负载下 ring drop 由【__】降至【__】。
+
+### 16.3 面试表述边界
+
+- 可以说“发布阶段避免额外完整 payload 拷贝”，不要笼统说“整个链路 0 拷贝”。
+- 可以说“第一批理论最早约3.6ms可用”，不要在无实测时说“端到端降低96ms”。
+- 可以说“实时调度降低长尾抖动风险”，不要说“`SCHED_RR` 保证小于1ms”。
+- 可以说“SPSC 避免队列互斥阻塞”，不要用固定 futex 耗时乘包数推导收益。
+- 外部公开的 4ms/16%/25% 只能作为量级参照，不能写成个人项目实测。
